@@ -4,9 +4,7 @@ from typing import Callable, Optional
 
 import torch
 import torch.nn.functional as F
-import sys
-sys.path.append('../../../executorch/backends/gemmini/utils')
-from utils import (
+from ..utils.utils import (
     get_groups_from_conv,
     is_depthwise_conv,
 )

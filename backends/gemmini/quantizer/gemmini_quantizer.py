@@ -9,20 +9,15 @@ from typing import Any, Callable, Optional, Set, TYPE_CHECKING
 import torch
 import torch._dynamo as torchdynamo
 import torch.nn.functional as F
-from gemmini_quantizer_utils import (
+from .gemmini_quantizer_utils import (
     _convert_scalars_to_attrs,
     OP_TO_ANNOTATOR,
     propagate_annotation,
 )
 from torchao.quantization.pt2e import (
-    FakeQuantize,
-    FusedMovingAvgObsFakeQuantize,
     HistogramObserver,
     MinMaxObserver,
-    MovingAverageMinMaxObserver,
-    MovingAveragePerChannelMinMaxObserver,
     PerChannelMinMaxObserver,
-    PlaceholderObserver,
 )
 from torchao.quantization.pt2e.quantizer import (
     get_module_name_filter,
@@ -90,9 +85,7 @@ def _get_supported_symmetric_config_and_operators() -> list[OperatorConfig]:
     supported_config_and_operators: list[OperatorConfig] = []
     for quantization_config in [
         get_symmetric_quantization_config(),
-        get_symmetric_quantization_config(is_qat=True),
         get_symmetric_quantization_config(is_per_channel=True),
-        get_symmetric_quantization_config(is_per_channel=True, is_qat=True),
     ]:
         ops = _supported_symmetric_quantized_operators()
         supported_config_and_operators.extend(
@@ -102,89 +95,56 @@ def _get_supported_symmetric_config_and_operators() -> list[OperatorConfig]:
     return copy.deepcopy(supported_config_and_operators)
 
 
+
 @functools.lru_cache
 def get_symmetric_quantization_config(
     is_per_channel: bool = False,
-    is_qat: bool = False,
-    is_dynamic: bool = False,
-    act_qmin: int = -128,
+    act_qmin: int = -127,
     act_qmax: int = 127,
     weight_qmin: int = -127,
     weight_qmax: int = 127,
 ):
     extra_args: dict[str, Any] = {"eps": 2**-12}
-    if is_qat:
-        if is_dynamic:
-            act_observer_or_fake_quant_ctr = FakeQuantize
-            dynamic_quant_observer = MovingAverageMinMaxObserver.with_args(
-                averaging_constant=1
-            )
-            extra_args["observer"] = dynamic_quant_observer
-        else:
-            act_observer_or_fake_quant_ctr = FusedMovingAvgObsFakeQuantize  # type: ignore[assignment]
-    else:
-        if is_dynamic:
-            act_observer_or_fake_quant_ctr = PlaceholderObserver  # type: ignore[assignment]
-        else:
-            act_observer_or_fake_quant_ctr = HistogramObserver  # type: ignore[assignment]
+    act_observer = HistogramObserver  # type: ignore[assignment]
 
     act_quantization_spec = QuantizationSpec(
         dtype=torch.int8,
         quant_min=act_qmin,
         quant_max=act_qmax,
-        qscheme=torch.per_tensor_affine,
-        is_dynamic=is_dynamic,
-        observer_or_fake_quant_ctr=act_observer_or_fake_quant_ctr.with_args(
+        qscheme=torch.per_tensor_symmetric,
+        observer_or_fake_quant_ctr=act_observer.with_args(
             **extra_args,
         ),
     )
     weight_qscheme = (
         torch.per_channel_symmetric if is_per_channel else torch.per_tensor_symmetric
     )
-    weight_observer_or_fake_quant_ctr: ObserverOrFakeQuantizeConstructor = (
+    weight_observer: ObserverOrFakeQuantizeConstructor = (
         MinMaxObserver
     )
-    if is_qat:
-        # TODO: qat + per channel?
-        weight_observer_or_fake_quant_ctr = FusedMovingAvgObsFakeQuantize
-    elif is_per_channel:
-        weight_observer_or_fake_quant_ctr = PerChannelMinMaxObserver
+    if is_per_channel:
+        weight_observer = PerChannelMinMaxObserver
 
     extra_args: dict[str, Any] = {"eps": 2**-12}
-    if is_qat:
-        if weight_qscheme == torch.per_tensor_symmetric:
-            extra_args["observer"] = MovingAverageMinMaxObserver
-        else:
-            extra_args["observer"] = MovingAveragePerChannelMinMaxObserver  # type: ignore[dict-item]
+
     weight_quantization_spec = QuantizationSpec(
         dtype=torch.int8,
         quant_min=weight_qmin,
         quant_max=weight_qmax,
         qscheme=weight_qscheme,
-        ch_axis=0,
-        is_dynamic=False,
-        observer_or_fake_quant_ctr=weight_observer_or_fake_quant_ctr.with_args(
+        ch_axis=0 if is_per_channel else None,
+        observer_or_fake_quant_ctr=weight_observer.with_args(
             **extra_args
         ),
     )
 
     bias_quantization_spec = None
-    if is_dynamic:
-        quantization_config = QuantizationConfig(
-            act_quantization_spec,
-            None,
-            weight_quantization_spec,
-            bias_quantization_spec,
-            is_qat,
-        )
-    else:
-        quantization_config = QuantizationConfig(
-            act_quantization_spec,
-            act_quantization_spec,
-            weight_quantization_spec,
-            bias_quantization_spec,
-            is_qat,
-        )
+    quantization_config = QuantizationConfig(
+        act_quantization_spec,
+        act_quantization_spec,
+        weight_quantization_spec,
+        bias_quantization_spec,
+    )
     return quantization_config
 
 
@@ -240,8 +200,6 @@ def _get_not_module_type_or_name_filter(
 @dataclass
 class QuantPattern:
     name: str
-    is_dynamic: bool
-    is_qat: bool
     op_overloads: Set[torch._ops.OpOverloadPacket]
 
 
@@ -276,22 +234,22 @@ CAT_TARGETS = {torch.ops.aten.cat.default}
 class GemminiQuantizer(Quantizer):
     supported_config_and_operators = _get_supported_config_and_operators()
     SUPPORTED_PATTERNS = [
-        QuantPattern("conv_bn_relu", False, True, CONV_TARGETS),
-        QuantPattern("conv_bn", False, True, CONV_TARGETS),
-        QuantPattern("conv_transpose_bn_relu", False, True, CONV_TRANSPOSE_TARGETS),
-        QuantPattern("conv_transpose_bn", False, True, CONV_TRANSPOSE_TARGETS),
-        QuantPattern("linear_relu", False, False, LINEAR_TARGETS),
-        QuantPattern("linear", True, False, LINEAR_TARGETS),
-        QuantPattern("conv", True, False, CONV_TARGETS),
-        QuantPattern("conv_transpose", True, False, CONV_TRANSPOSE_TARGETS),
-        QuantPattern("conv_relu", False, False, CONV_TARGETS),
-        QuantPattern("conv_transpose_relu", False, False, CONV_TRANSPOSE_TARGETS),
-        QuantPattern("adaptive_avg_pool2d", False, False, ADAPTIVE_AVG_POOL2D_TARGETS),
-        QuantPattern("add_relu", False, False, ADD_TARGETS),
-        QuantPattern("add", False, False, ADD_TARGETS),
-        QuantPattern("mul_relu", False, False, MUL_TARGETS),
-        QuantPattern("mul", False, False, MUL_TARGETS),
-        QuantPattern("cat", False, False, CAT_TARGETS),
+        QuantPattern("conv_bn_relu", CONV_TARGETS),
+        QuantPattern("conv_bn", CONV_TARGETS),
+        QuantPattern("conv_transpose_bn_relu", CONV_TRANSPOSE_TARGETS),
+        QuantPattern("conv_transpose_bn", CONV_TRANSPOSE_TARGETS),
+        QuantPattern("linear_relu", LINEAR_TARGETS),
+        QuantPattern("linear", LINEAR_TARGETS),
+        QuantPattern("conv", CONV_TARGETS),
+        QuantPattern("conv_transpose", CONV_TRANSPOSE_TARGETS),
+        QuantPattern("conv_relu", CONV_TARGETS),
+        QuantPattern("conv_transpose_relu", CONV_TRANSPOSE_TARGETS),
+        QuantPattern("adaptive_avg_pool2d", ADAPTIVE_AVG_POOL2D_TARGETS),
+        QuantPattern("add_relu", ADD_TARGETS),
+        QuantPattern("add", ADD_TARGETS),
+        QuantPattern("mul_relu", MUL_TARGETS),
+        QuantPattern("mul", MUL_TARGETS),
+        QuantPattern("cat", CAT_TARGETS),
     ]
 
     def __init__(self) -> None:
@@ -383,7 +341,6 @@ class GemminiQuantizer(Quantizer):
         return _convert_scalars_to_attrs(model)
 
     def annotate(self, model: torch.fx.GraphModule) -> torch.fx.GraphModule:
-        """just handling global spec for now"""
         model = self._annotate_for_quantization_config(model)
         propagate_annotation(model)
         return model
@@ -410,18 +367,7 @@ class GemminiQuantizer(Quantizer):
                 # if operator_target is specified, skip patterns that aren't
                 # associated with that target
                 continue
-            if quantization_config.input_activation.is_dynamic and pattern.is_dynamic:
-                OP_TO_ANNOTATOR[pattern.name](
-                    model, quantization_config, combined_filter_fn
-                )
-            elif quantization_config.is_qat and pattern.is_qat:
-                OP_TO_ANNOTATOR[pattern.name](
-                    model, quantization_config, combined_filter_fn
-                )
-            elif not quantization_config.input_activation.is_dynamic:
-                OP_TO_ANNOTATOR[pattern.name](
-                    model, quantization_config, combined_filter_fn
-                )
+            OP_TO_ANNOTATOR[pattern.name](model, quantization_config, combined_filter_fn)
 
         return model
 
