@@ -1,6 +1,6 @@
 # mypy: allow-untyped-defs
 import itertools
-from typing import Callable, Optional
+from typing import Callable, List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -13,12 +13,12 @@ from torch.fx import Node
 from torch.fx.passes.utils.matcher_with_name_node_map_utils import (
     SubgraphMatcherWithNameNodeMap,
 )
-from torchao.quantization.pt2e import WrapperModule
+from torchao.quantization.pt2e import ObserverOrFakeQuantize, WrapperModule
 from torchao.quantization.pt2e.graph_utils import get_source_partitions
 from torchao.quantization.pt2e.quantizer import (
     annotate_input_qspec_map,
     annotate_output_qspec,
-    get_bias_qspec,
+    DerivedQuantizationSpec,
     get_input_act_qspec,
     get_output_act_qspec,
     get_weight_qspec,
@@ -49,6 +49,27 @@ __all__ = [
     "OP_TO_ANNOTATOR",
     "propagate_annotation",
 ]
+
+
+def get_bias_qparams(
+    obs_or_fqs: List[ObserverOrFakeQuantize],
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    act_scale, _ = obs_or_fqs[0].calculate_qparams()
+    weight_scale, _ = obs_or_fqs[1].calculate_qparams()
+    bias_scale = act_scale * weight_scale
+    bias_zero_point = torch.zeros_like(bias_scale, dtype=torch.int32)
+    return bias_scale, bias_zero_point
+
+
+def get_bias_qspec(act_node: Node, weight_node: Node, node: Node) -> DerivedQuantizationSpec:
+    return DerivedQuantizationSpec(
+        derived_from=[(act_node, node), (weight_node, node)],
+        derive_qparams_fn=get_bias_qparams,
+        dtype=torch.int32,
+        quant_min=-2**31,
+        quant_max=2**31 - 1,
+        qscheme=torch.per_tensor_symmetric,
+    )
 
 
 AnnotatorType = Callable[
@@ -134,7 +155,6 @@ def _annotate_linear(
     input_act_qspec = get_input_act_qspec(quantization_config)
     output_act_qspec = get_output_act_qspec(quantization_config)
     weight_qspec = get_weight_qspec(quantization_config)
-    bias_qspec = get_bias_qspec(quantization_config)
     for node in gm.graph.nodes:
         if node.op != "call_function" or node.target != torch.ops.aten.linear.default:
             continue
@@ -162,7 +182,7 @@ def _annotate_linear(
                 annotate_input_qspec_map(
                     node,
                     bias_node,
-                    bias_qspec,
+                    get_bias_qspec(act_node, weight_node, node),
                 )
                 nodes_to_mark_annotated.append(bias_node)
             annotate_output_qspec(node, output_act_qspec)
@@ -183,7 +203,6 @@ def _annotate_linear_relu(
     input_act_qspec = get_input_act_qspec(quantization_config)
     output_act_qspec = get_output_act_qspec(quantization_config)
     weight_qspec = get_weight_qspec(quantization_config)
-    bias_qspec = get_bias_qspec(quantization_config)
     for node in gm.graph.nodes:
         if not is_relu_node(node):
             continue
@@ -214,7 +233,7 @@ def _annotate_linear_relu(
         partition = [relu_node, linear_node, weight]
         bias = linear_node.args[2] if len(linear_node.args) > 2 else None
         if isinstance(bias, Node):
-            input_qspec_map[bias] = bias_qspec
+            input_qspec_map[bias] = get_bias_qspec(input_act, weight, linear_node)
             partition.append(bias)
 
         if _is_annotated(partition):
@@ -301,7 +320,7 @@ def _do_annotate_conv(
 
         bias = conv_node.args[2] if len(conv_node.args) > 2 else None
         if isinstance(bias, Node):
-            input_qspec_map[bias] = get_bias_qspec(quantization_config)
+            input_qspec_map[bias] = get_bias_qspec(input_act, weight, conv_node)
             partition.append(bias)
 
         if _is_annotated(partition) or skip:
@@ -361,7 +380,7 @@ def _do_annotate_conv_relu(
         partition = [relu_node, conv_node, conv_node.args[1]]
         bias = conv_node.args[2] if len(conv_node.args) > 2 else None
         if isinstance(bias, Node):
-            input_qspec_map[bias] = get_bias_qspec(quantization_config)
+            input_qspec_map[bias] = get_bias_qspec(input_act, weight, conv_node)
             partition.append(bias)
 
         if _is_annotated(partition):
@@ -617,7 +636,9 @@ def _do_annotate_conv_bn(  # noqa: C901
         input_qspec_map[input_node] = get_input_act_qspec(quantization_config)
         input_qspec_map[weight_node] = get_weight_qspec(quantization_config)
         if bias_node is not None:
-            input_qspec_map[bias_node] = get_bias_qspec(quantization_config)
+            input_qspec_map[bias_node] = get_bias_qspec(
+                input_node, weight_node, conv_node
+            )
         conv_node.meta[Q_ANNOTATION_KEY] = QuantizationAnnotation(
             input_qspec_map=input_qspec_map,
             _annotated=True,
