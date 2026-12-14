@@ -122,6 +122,13 @@ def is_relu_node(node: Node) -> bool:
     ]
 
 
+def is_leaky_relu_node(node: Node) -> bool:
+    return node.op == "call_function" and node.target in [
+        torch.ops.aten.leaky_relu.default,
+        torch.ops.aten.leaky_relu_.default,
+    ]
+
+
 def _is_annotated(nodes: list[Node]):
     """
     Given a list of nodes (that represents an operator pattern),
@@ -199,12 +206,31 @@ def _annotate_linear_relu(
     filter_fn: Optional[Callable[[Node], bool]] = None,
 ) -> Optional[list[list[Node]]]:
     print("_annotate_linear_relu")
+    return _do_annotate_linear_act(gm, quantization_config, filter_fn, is_relu_node)
+
+
+@register_annotator("linear_leaky_relu")
+def _annotate_linear_leaky_relu(
+    gm: torch.fx.GraphModule,
+    quantization_config: Optional[QuantizationConfig],
+    filter_fn: Optional[Callable[[Node], bool]] = None,
+) -> Optional[list[list[Node]]]:
+    print("_annotate_linear_leaky_relu")
+    return _do_annotate_linear_act(gm, quantization_config, filter_fn, is_leaky_relu_node)
+
+
+def _do_annotate_linear_act(
+    gm: torch.fx.GraphModule,
+    quantization_config: Optional[QuantizationConfig],
+    filter_fn: Optional[Callable[[Node], bool]],
+    is_act_node: Callable[[Node], bool],
+) -> Optional[list[list[Node]]]:
     annotated_partitions = []
     input_act_qspec = get_input_act_qspec(quantization_config)
     output_act_qspec = get_output_act_qspec(quantization_config)
     weight_qspec = get_weight_qspec(quantization_config)
     for node in gm.graph.nodes:
-        if not is_relu_node(node):
+        if not is_act_node(node):
             continue
         relu_node = node
         maybe_linear_node = node.args[0]
@@ -274,7 +300,7 @@ def _do_annotate_conv(
         # So we skip if the conv node is consumed by a single relu node
         if len(conv_node.users) == 1:
             user = list(conv_node.users.keys())[0]
-            if is_relu_node(user):
+            if is_relu_node(user) or (not is_conv_transpose and is_leaky_relu_node(user)):
                 continue
 
         # Tracks conditions for whether or not to skip
@@ -344,10 +370,11 @@ def _do_annotate_conv_relu(
     quantization_config: Optional[QuantizationConfig],
     filter_fn: Optional[Callable[[Node], bool]] = None,
     is_conv_transpose: bool = False,
+    is_act_node: Callable[[Node], bool] = is_relu_node,
 ):
     annotated_partitions = []
     for n in gm.graph.nodes:
-        if not is_relu_node(n):
+        if not is_act_node(n):
             continue
         relu_node = n
         maybe_conv_node = n.args[0]
@@ -435,6 +462,19 @@ def _annotate_conv_relu(
     print("_annotate_conv_relu")
     return _do_annotate_conv_relu(
         gm, quantization_config, filter_fn, is_conv_transpose=False
+    )
+
+
+@register_annotator("conv_leaky_relu")
+def _annotate_conv_leaky_relu(
+    gm: torch.fx.GraphModule,
+    quantization_config: Optional[QuantizationConfig],
+    filter_fn: Optional[Callable[[Node], bool]] = None,
+) -> Optional[list[list[Node]]]:
+    print("_annotate_conv_leaky_relu")
+    return _do_annotate_conv_relu(
+        gm, quantization_config, filter_fn, is_conv_transpose=False,
+        is_act_node=is_leaky_relu_node,
     )
 
 
@@ -780,15 +820,34 @@ def _is_input_non_float_tensor(node: Node):
 
 
 @register_annotator("add_relu")
-def _annotate_add_relu(  # noqa: C901
+def _annotate_add_relu(
     gm: torch.fx.GraphModule,
     quantization_config: Optional[QuantizationConfig],
     filter_fn: Optional[Callable[[Node], bool]] = None,
 ) -> Optional[list[list[Node]]]:
     print("_annotate_add_relu")
+    return _do_annotate_add_act(gm, quantization_config, filter_fn, is_relu_node)
+
+
+@register_annotator("add_leaky_relu")
+def _annotate_add_leaky_relu(
+    gm: torch.fx.GraphModule,
+    quantization_config: Optional[QuantizationConfig],
+    filter_fn: Optional[Callable[[Node], bool]] = None,
+) -> Optional[list[list[Node]]]:
+    print("_annotate_add_leaky_relu")
+    return _do_annotate_add_act(gm, quantization_config, filter_fn, is_leaky_relu_node)
+
+
+def _do_annotate_add_act(  # noqa: C901
+    gm: torch.fx.GraphModule,
+    quantization_config: Optional[QuantizationConfig],
+    filter_fn: Optional[Callable[[Node], bool]],
+    is_act_node: Callable[[Node], bool],
+) -> Optional[list[list[Node]]]:
     annotated_partitions = []
     for node in gm.graph.nodes:
-        if not is_relu_node(node):
+        if not is_act_node(node):
             continue
         relu_node = node
         maybe_add = node.args[0]
@@ -907,15 +966,34 @@ def _annotate_add(
 
 
 @register_annotator("mul_relu")
-def _annotate_mul_relu(  # noqa: C901
+def _annotate_mul_relu(
     gm: torch.fx.GraphModule,
     quantization_config: Optional[QuantizationConfig],
     filter_fn: Optional[Callable[[Node], bool]] = None,
 ) -> Optional[list[list[Node]]]:
     print("_annotate_mul_relu")
+    return _do_annotate_mul_act(gm, quantization_config, filter_fn, is_relu_node)
+
+
+@register_annotator("mul_leaky_relu")
+def _annotate_mul_leaky_relu(
+    gm: torch.fx.GraphModule,
+    quantization_config: Optional[QuantizationConfig],
+    filter_fn: Optional[Callable[[Node], bool]] = None,
+) -> Optional[list[list[Node]]]:
+    print("_annotate_mul_leaky_relu")
+    return _do_annotate_mul_act(gm, quantization_config, filter_fn, is_leaky_relu_node)
+
+
+def _do_annotate_mul_act(  # noqa: C901
+    gm: torch.fx.GraphModule,
+    quantization_config: Optional[QuantizationConfig],
+    filter_fn: Optional[Callable[[Node], bool]],
+    is_act_node: Callable[[Node], bool],
+) -> Optional[list[list[Node]]]:
     annotated_partitions = []
     for node in gm.graph.nodes:
-        if not is_relu_node(node):
+        if not is_act_node(node):
             continue
         relu_node = node
         maybe_mul = node.args[0]
